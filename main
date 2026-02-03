@@ -1,0 +1,421 @@
+from charm.toolbox.pairinggroup import PairingGroup, ZR, G1,G2, GT,pair
+from Crypto.Util.number import getPrime, inverse, bytes_to_long, long_to_bytes
+from math import ceil
+from queue import Queue
+from gmssl import sm3
+from sympy import mod_inverse
+import hashlib
+import time
+import random
+
+HASH_SIZE = 32  # sm3输出256位（32字节）
+KEY_LEN = 128  # 默认密钥位数
+hlen = 320  # 8 * ceil(5 * log(N, 2) / 32)
+group = PairingGroup('BN254')
+N = group.order()
+
+
+def to_byte(x, size=None):
+    if type(x) is int:
+        return x.to_bytes(size if size else ceil(x.bit_length() / 8), byteorder='big')
+    elif type(x) in (str, bytes):
+        x = x.encode() if type(x) is str else x
+        return x[:size] if size and len(x) > size else x  # 超过指定长度，则截取左侧字符
+    elif type(x) in (tuple, list):
+        return b''.join(to_byte(c, size) for c in x)
+    return bytes(x)[:size] if size else bytes(x)
+
+def mod_inv(a, mod):
+    if a == 0:
+        return 0
+    lm, low, hm, high = 1, a % mod, 0, mod
+    while low > 1:
+        r = high // low
+        lm, low, hm, high = hm - lm * r, high - low * r, lm, low
+    return lm % mod
+ 
+ 
+# 将字节转换为int
+def to_int(byte):
+    return int.from_bytes(byte, byteorder='big')
+
+# SM9算法(GB_T 38635.2-2020) 5.3.6定义的密钥派生函数
+# Z为bytes类型，klen表示输出密钥比特长度（8的倍数）；输出为bytes类型
+
+def KDF(Z, klen=KEY_LEN):
+    """优化的密钥派生函数 - 使用SM3正确的二进制输出"""
+    ksize = klen >> 3
+    K = bytearray()
+    
+    for ct in range(1, (ksize + HASH_SIZE - 1) // HASH_SIZE + 1):
+        # 关键修改：使用 bytearray 而不是 bytes
+        data = bytearray(Z + ct.to_bytes(4, 'big'))
+        hash_hex = sm3.sm3_hash(data)
+        # hex 字符串转 bytes
+        hash_bytes = bytes.fromhex(hash_hex)
+        K.extend(hash_bytes)
+    
+    return bytes(K[:ksize])
+
+def H(i, Z):
+    """优化的哈希函数 H: {0,1}* -> Z_p"""
+    Z = to_byte(Z)
+    # 直接生成足够长度的哈希输出
+    hash_output = KDF(to_byte(i, 1) + Z, hlen)
+    # 转换为整数后取模，确保在 [1, N-1] 范围内
+    Ha = int.from_bytes(hash_output, 'big')
+    return (Ha % (N - 1)) + 1
+
+#这是新的杂凑函数{0,1}×G1->G1
+def H_1(Z, P):
+    """
+    H_1: {0,1}* × G1 -> G1
+    使用哈希到曲线方法，避免 P^h 的大指数运算
+    """
+    Z_bytes = to_byte(Z)
+    # 使用group.hash直接映射到G1，比 P^h 快100倍以上
+    return group.hash(b'H1:' + Z_bytes, G1)
+
+# ========== 优化的H_3：明确返回ZR元素 ==========
+def H_3(Z, P):
+    """
+    H_3: Z_p × G1 -> Z_p (实际返回ZR元素)
+    """
+    Z_bytes = to_byte(int(Z))  # 确保Z是整数后转bytes
+    # 使用group.serialize序列化群元素，比str()高效且确定
+    P_bytes = group.serialize(P)
+    
+    # 直接哈希到ZR
+    return group.hash(b'H3:' + Z_bytes + P_bytes, ZR)
+
+# ========== 优化的H_4：同样返回ZR ==========
+def H_4(Z, P1, P2):
+    """
+    H_4: {0,1}* × G1 × G1 -> Z_p (实际返回ZR元素)
+    """
+    Z_bytes = to_byte(Z)
+    P1_bytes = group.serialize(P1)
+    P2_bytes = group.serialize(P2)
+    
+    return group.hash(b'H4:' + Z_bytes + P1_bytes + P2_bytes, ZR)
+
+def path_to_root(node):
+    """返回从叶子节点到根节点的路径"""
+    path = []
+    while node:
+        path.append(node)
+        node = node.parent  # 通过父节点回溯到根节点
+    return path
+
+# 定义二叉树节点类
+class TreeNode:
+    def __init__(self, value):
+        self.value = value
+        self.left = None
+        self.right = None
+        self.parent = None
+
+# 构造完全二叉树
+def build_complete_binary_tree(arr):
+    if not arr:
+        return None
+    
+    root = TreeNode(arr[0])
+    node = None
+    q = Queue()
+    q.put(root)
+    
+    i = 1
+    while not q.empty() and i < len(arr):
+        current = q.get()
+        
+        # 添加左子节点
+        if i < len(arr):
+            current.left = TreeNode(arr[i])
+            current.left.parent = current
+            q.put(current.left)
+            i += 1
+        
+        # 添加右子节点
+        if i < len(arr):
+            current.right = TreeNode(arr[i])
+            current.right.parent = current
+            q.put(current.right)
+            i += 1
+            
+        if(current.value == 10):
+            node = current
+    
+    return root, node
+
+# 层次遍历二叉树
+def level_order_traversal(root, RL_ID):
+    if not root:
+        return []
+    
+    result = []
+    q = Queue()
+    q.put(root)
+    
+    while not q.empty():
+        current = q.get()
+        if current.value in RL_ID:
+            result.append(current)
+        
+        if current.left:
+            q.put(current.left)
+        if current.right:
+            q.put(current.right)
+    
+    return result
+
+def KUNode(tree, RL, t):
+    """
+    更新节点生成算法
+    :param tree: 二叉树根节点
+    :param RL: 撤销列表，包含 (t', id) 的元组
+    :param t: 当前时间
+    :return: 需要生成更新密钥的节点集合 KUNodes
+    """
+    X = set()  # 被撤销用户的路径节点集合
+    Y = set()  # 需要生成更新密钥的节点集合
+    
+
+
+    # 遍历撤销列表，找到所有在时间 t 之前被撤销的用户路径节点
+    for (t_prime, id_node) in RL:
+        if t_prime <= t:
+            # 假设 id_node 是叶子节点，获取从叶子节点到根节点的路径
+            path = path_to_root(id_node)
+            X.update(path)
+
+    # 遍历所有节点，找到未被撤销的节点
+    def traverse(node):
+        if node is None:
+            return
+        if node in X:
+            if node.left not in X and node.left != None:
+                Y.add(node.left)
+            if node.right not in X and node.left != None:
+                Y.add(node.right)   
+        traverse(node.left)
+        traverse(node.right)
+    
+    traverse(tree)
+
+    # 如果没有被撤销的用户，返回根节点
+    if not Y:
+        Y.add(tree)
+
+    return Y
+
+class ChameleonHash:
+    def __init__(self):
+        self.g = group.random(G1)  # G1群的随机生成元
+        
+    def keygen(self):
+        sk = group.random(ZR)  # 私钥
+        pk = self.g ** sk           # 公钥
+        return sk, pk
+        
+    def hash(self, pk, message, r=None):
+        if r is None:
+            r = group.random(ZR)
+            
+        # 将消息哈希到ZR
+        h = group.hash(message, ZR)
+        
+        # 计算哈希值：H = g^r * pk^h
+        ch = (self.g ** r) * (pk ** h)
+        return ch, r
+        
+    def forge(self, sk, original_message, original_r, new_message):
+        # 计算原始消息哈希
+        h_orig = group.hash(original_message, ZR)
+        
+        # 计算新消息哈希
+        h_new = group.hash(new_message, ZR)
+        
+        # 计算新的随机数：r' = r + (h_orig - h_new) * sk^-1
+#         sk_inv = sk ** -1  # 计算私钥的逆元
+        delta_h = h_orig - h_new
+        new_r = original_r + (delta_h * sk)
+        return new_r
+        
+    def verify(self, pk, message, r, ch):
+        # 重新计算哈希值
+        h = group.hash(message, ZR)
+        computed_ch = (self.g ** r) * (pk ** h)
+        return computed_ch == ch
+
+
+class SM9:
+    def __init__(self, ID = '', hid_s = 1,sk = None, S_ID = None, rxP_1 = None, h_ID = None,P1 = None, P2 = None, s= None):
+        # 系统参数
+        self.hid_s = hid_s
+        self.ID = ID
+        self.P1 = P1
+        self.P2 = P2
+        self.s = s
+        #防止二次获取随机值
+        if(ID == ''):
+            self.P1 = group.random(G1)  # 生成元
+            self.P2 = group.random(G2)
+            self.s = group.random(ZR)  # 系统私钥
+        self.P_pub = self.P2 ** self.s  # 系统公钥
+        
+        self.sk = sk
+        self.S_ID = S_ID
+
+        self.g = pair(self.P1,self.P_pub)
+               
+        self.rxP_1 = rxP_1
+        self.h_ID = h_ID
+
+    def keygen(self, ID, rxP_1, rP_1, xP_2, h_ID):
+        e1 = pair(rxP_1,self.P2)
+        e2 = pair(rP_1,xP_2)
+        if(e1 == e2):
+            S_ID = H_1(ID,rP_1) ** self.s
+            h_id = H_3(h_ID,rxP_1)
+            t1 = h_id + self.s
+            if t1 == 0:  # 需重新产生签名主密钥，并更新所有用户的签名密钥
+                return False
+            t2 = self.s * (t1 ** -1)
+            sk, P_pub = self.P1 ** t2, self.P_pub  # 用户签名私钥和签名主公钥
+            #会发生二次初始化，传P1，P2和s是为了防止二次获取随机值
+            return SM9(ID, self.hid_s, sk, S_ID, rxP_1,h_ID,self.P1,self.P2,self.s)
+        else:
+            return False
+        
+    def updateK(self, node):
+        t1 = H(1, node) + self.s
+        if t1 == 0:  # 需重新产生签名主密钥，并更新所有用户的签名密钥
+            return False
+        t2 = self.s * (t1 ** -1)
+        return self.P1 ** t2
+
+    def sign(self, sk, message):
+        # 签名生成
+        r = group.random(ZR)
+        w = self.g ** r
+        h = H(1,message+str(w))
+        l = r-h
+        S = sk ** l
+        return (S,h,self.rxP_1, h_ID, r)
+
+
+    def verify(self, message, signature):
+        # 签名验证
+        S_,h_,rxP_1_,h_ID_, r = signature
+        
+        t = self.g ** h_
+        P = self.P2 ** H_3(h_ID_,rxP_1_) + self.P_pub
+        
+        u = pair(S_,P)
+        w = u * t
+        h_2 = H(1,message+str(w))    
+        return h_ == h_2
+    
+    def open_ID(self, ID, rxP1, rP1, xP2):
+        if(pair(rxP1, self.P2) != pair(rP1, xP2)):
+            return False
+        if(pair(self.S_ID, self.P2) != pair(H_1(ID, rP1), self.P_pub)):
+            return False
+        return ID
+    
+    def SUF_sign(self, ch, m, sk, pk):
+        h1, r1 = ch.hash(pk, m) 
+        sign = self.sign(self.sk, str(h1))
+        S, h, rxP_1, h_ID, r = sign
+        str_h, str_h_ID = str(h), str(h_ID)   
+        h2 = H_4(m+str_h+str_h_ID, rxP_1, S) 
+        r2 = ch.forge(sk, m, r1, str(h2))  
+        
+        return (S, h, rxP_1, h_ID, r, r2)
+    
+    def SUF_verify(self, ch, m, sign):
+        S, h, rxP_1, h_ID, r, r2 = sign
+        str_h, str_h_ID= str(h), str(h_ID)
+        H = H_4(m+str_h+str_h_ID, rxP_1, S)
+        H_HK, _= ch.hash(pk, str(H), r2)
+        signature = (S, h, rxP_1, h_ID, r)
+        
+        return self.verify(str(H_HK), signature)
+
+# 测试代码
+if __name__ == "__main__": 
+    start_time = time.time()
+    
+    sm9 = SM9()
+    ch_sys = ChameleonHash()          #初始化变色龙哈希参数 
+    # 密钥生成
+    sk, pk = ch_sys.keygen()
+    
+    # 用户标识
+    ID = "Alice"
+    r, x = group.random(ZR), group.random(ZR)
+    
+    rxP_1 = (sm9.P1 * r) * x
+    rP_1 = sm9.P1 * r 
+    xP_2 = sm9.P2 * x
+    h_ID = H(1,ID+str(x)) 
+    
+    # 生成用户签名密钥
+    sm9_A = sm9.keygen(ID, rxP_1, rP_1, xP_2, h_ID)
+    
+    #追踪身份
+    O_ID = sm9_A.open_ID(ID, rxP_1, rP_1, xP_2)  
+    print(O_ID)
+    
+    m = "hello world!"
+    V, R = group.random(ZR), group.random(ZR)
+    M = m + str(start_time) + str(V) + str(R)
+    
+    start_time = time.time()
+    
+    sign_1 = sm9_A.SUF_sign(ch_sys, M, sk, pk) 
+    #基于SM9可撤销群签名只要利用更新密钥再调用签名算法即可获得
+    #密钥更新算法已给出
+
+    end_time = time.time()
+    # 计算运行时间
+    elapsed_time = end_time - start_time
+    print(f"运行时间: {elapsed_time:.6f} 秒")
+
+    print("这是变色龙哈希的签名", sign_1)
+    
+    is_valid = sm9_A.SUF_verify(ch_sys, M, sign_1)
+    
+    print(is_valid)
+    
+
+
+#     #下面是更新密钥的部分
+#     arr = []
+#     for i in range(1, 16384):
+#         arr.append(i)
+#     # 构造完全二叉树
+    
+#     root, node = build_complete_binary_tree(arr)
+    
+#     RL_ID = random.sample(range(8192, 16384),0)  #ID
+#     RL = []   #存放时间和叶节点（t，node）
+
+#     RL_nodes = level_order_traversal(root, RL_ID)   #存放叶节点node
+#     for i in range(0, 0):
+#         RL.append((i,RL_nodes[i] )) 
+        
+#     start_time = time.time()
+#     KUNodes = KUNode(root, RL, 600)   #获取更新节点 
+ 
+# #     i = 1
+# #     for node in KUNodes:
+# #         print(node.value, i)
+# #         i = i+1
+#     uk_t = []
+#     t = "2025.0301"
+#     for node in KUNodes:
+#         uk = sm9.updateK(t + str(node.value))
+#         uk_t.append(uk)
+     
